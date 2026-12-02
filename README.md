@@ -55,15 +55,31 @@
    cd deepseek-voice
    chmod +x 启动_Mac.command
    ```
-2. 双击 `启动_Mac.command`：首次会自动创建独立虚拟环境、安装依赖，并在桌面生成带图标的 **`DeepSeek Voice.app`**。
-3. 在 macOS **系统设置 → 隐私与安全性** 中允许 **麦克风** 和 **辅助功能** 权限（用于全局快捷键监听与自动 `Cmd+C` / `Cmd+V`）。
+2. 运行 `./启动_Mac.command`：首次会自动创建独立虚拟环境、安装依赖，并在 **`/Applications/`（应用程序）** 目录生成进程内直载 Python 的原生 **`DeepSeek Voice.app`**（可拖入底部程序坞常驻，不占桌面）。
+3. 首次打开若顶部提示未授权，点击 **去授权** 在 macOS **系统设置 → 隐私与安全性** 中允许 **辅助功能** 和 **麦克风**（开启后 1.5 秒内自动生效，无需重启）。
+4. MacBook 默认 `F2` 为亮度键，推荐在 **通用 → 对话快捷键** 中改为 **`右 Option`**（或按 `Fn + F2`）。
+
+---
+
+## 双端架构与开发协作
+
+Windows 与 macOS 共享底层语音识别、润色、录音与热键逻辑，**桌面 UI 按系统完全分离**，互不干扰：
+
+| 入口 / 模块 | 作用 |
+|---|---|
+| `app.py` | 统一跨平台入口，按 `sys.platform` 自动分发至 `app_win.py` 或 `app_mac.py` |
+| `app_win.py` | Windows 专属无边框深色面板（改动 Windows UI 只动这里） |
+| `app_mac.py` | macOS 原生偏好设置风格界面，自动适配深浅色模式与原生快捷键（改动 Mac UI 只动这里） |
+| `hotkey_paste.py` / `vocab_learner.py` / `audio_recorder.py` / `deepseek_client.py` | 双端共用核心（平台差异通过 `IS_MAC` 严格隔离） |
+
+> **macOS 端维护与避坑必读**：详见 [MACOS.md](MACOS.md)（包含进程内 `libpython` 启动器、TCC 权限与签名注意事项、Quartz 粘贴与原生 AX 记词说明）。
 
 ---
 
 ## 首次配置
-1. 打开软件主界面，点击右下角 **设置 → 接口**。
+1. 打开软件主界面，进入 **接口** 页（Windows：右下角「设置 → 接口」；macOS：顶部工具栏「接口」或 `⌘,`）。
 2. 填入 **DeepSeek API Key** 与 **阿里云百炼 API Key**（若只用 DeepSeek，可将语音识别切到 `DeepSeek`），点击 **验证** 确认连通。
-3. 回到主界面点击键帽即可随时更换你习惯的全局快捷键，右上角关闭按钮会最小化到系统托盘常驻。
+3. 回到主页点击快捷键按钮即可随时更换习惯的热键；关闭窗口会自动隐藏到托盘 / 顶部菜单栏常驻。
 
 ---
 

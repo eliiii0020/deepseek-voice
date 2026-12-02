@@ -65,26 +65,36 @@ class AudioRecorder:
             stream: Optional[sd.RawInputStream] = None
             chosen_rate = 16000
 
-            for rate in PREFERRED_SAMPLE_RATES:
-                try:
-                    stream = sd.RawInputStream(
-                        samplerate=rate,
-                        channels=1,
-                        dtype="int16",
-                        blocksize=int(rate * 0.05),
-                        callback=self._callback,
-                    )
-                    stream.start()
-                    chosen_rate = rate
+            for attempt in range(2):
+                for rate in PREFERRED_SAMPLE_RATES:
+                    try:
+                        stream = sd.RawInputStream(
+                            samplerate=rate,
+                            channels=1,
+                            dtype="int16",
+                            blocksize=int(rate * 0.05),
+                            callback=self._callback,
+                        )
+                        stream.start()
+                        chosen_rate = rate
+                        break
+                    except Exception as exc:
+                        last_err = exc
+                        if stream is not None:
+                            try:
+                                stream.close()
+                            except Exception:
+                                pass
+                            stream = None
+                if stream is not None:
                     break
-                except Exception as exc:
-                    last_err = exc
-                    if stream is not None:
-                        try:
-                            stream.close()
-                        except Exception:
-                            pass
-                        stream = None
+                # 首次失败时刷新 PortAudio 设备列表（兼容 macOS 蓝牙耳机/麦克风热插拔切换）
+                if attempt == 0:
+                    try:
+                        sd._terminate()
+                        sd._initialize()
+                    except Exception:
+                        break
 
             if stream is None:
                 raise RuntimeError(f"无法打开麦克风：{last_err}")

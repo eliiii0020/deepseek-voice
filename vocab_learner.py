@@ -71,6 +71,43 @@ def _read_focused_text_win() -> Optional[tuple[str, str]]:
 
 
 def _read_focused_text_mac() -> Optional[tuple[str, str]]:
+    """优先走原生 Accessibility API（复用辅助功能权限，不弹 System Events 自动化弹窗且零卡顿）."""
+    try:
+        import ApplicationServices as AS
+        from AppKit import NSWorkspace
+
+        front = NSWorkspace.sharedWorkspace().frontmostApplication()
+        proc_name = str(front.localizedName() or "mac") if front is not None else "mac"
+        pid = int(front.processIdentifier()) if front is not None else 0
+
+        focused = None
+        system = AS.AXUIElementCreateSystemWide()
+        err, el = AS.AXUIElementCopyAttributeValue(system, AS.kAXFocusedUIElementAttribute, None)
+        if err == 0 and el is not None:
+            focused = el
+        elif pid > 0:
+            app_el = AS.AXUIElementCreateApplication(pid)
+            err2, el2 = AS.AXUIElementCopyAttributeValue(app_el, AS.kAXFocusedUIElementAttribute, None)
+            if err2 == 0 and el2 is not None:
+                focused = el2
+
+        if focused is None:
+            return None
+
+        err_sr, subrole = AS.AXUIElementCopyAttributeValue(focused, AS.kAXSubroleAttribute, None)
+        if err_sr == 0 and str(subrole or "") == "AXSecureTextField":
+            return None
+
+        err_v, val = AS.AXUIElementCopyAttributeValue(focused, AS.kAXValueAttribute, None)
+        if err_v == 0 and isinstance(val, str) and val.strip():
+            return (f"{proc_name}:{pid}", val[:4000])
+        return None
+    except ImportError:
+        pass
+    except Exception:
+        return None
+
+    # 仅在未安装 PyObjC 时退回 AppleScript
     script = (
         'tell application "System Events"\n'
         "  set fp to first application process whose frontmost is true\n"

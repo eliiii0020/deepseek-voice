@@ -81,6 +81,83 @@ WIN_VK_MAP: dict[int, tuple[str, str, bool]] = {
     222: ("'", "'", False),
 }
 
+# macOS Carbon 硬件虚拟键码映射（避免 Option 组合键或中文输入法下 key.char 变形导致热键失效）
+MAC_VK_MAP: dict[int, tuple[str, str, bool]] = {
+    0: ("a", "a", False),
+    1: ("s", "s", False),
+    2: ("d", "d", False),
+    3: ("f", "f", False),
+    4: ("h", "h", False),
+    5: ("g", "g", False),
+    6: ("z", "z", False),
+    7: ("x", "x", False),
+    8: ("c", "c", False),
+    9: ("v", "v", False),
+    11: ("b", "b", False),
+    12: ("q", "q", False),
+    13: ("w", "w", False),
+    14: ("e", "e", False),
+    15: ("r", "r", False),
+    16: ("y", "y", False),
+    17: ("t", "t", False),
+    18: ("1", "1", False),
+    19: ("2", "2", False),
+    20: ("3", "3", False),
+    21: ("4", "4", False),
+    22: ("6", "6", False),
+    23: ("5", "5", False),
+    24: ("=", "=", False),
+    25: ("9", "9", False),
+    26: ("7", "7", False),
+    27: ("-", "-", False),
+    28: ("8", "8", False),
+    29: ("0", "0", False),
+    30: ("]", "]", False),
+    31: ("o", "o", False),
+    32: ("u", "u", False),
+    33: ("[", "[", False),
+    34: ("i", "i", False),
+    35: ("p", "p", False),
+    36: ("enter", "enter", False),
+    37: ("l", "l", False),
+    38: ("j", "j", False),
+    39: ("'", "'", False),
+    40: ("k", "k", False),
+    41: (";", ";", False),
+    42: ("\\", "\\", False),
+    43: (",", ",", False),
+    44: ("/", "/", False),
+    45: ("n", "n", False),
+    46: ("m", "m", False),
+    47: (".", ".", False),
+    48: ("tab", "tab", False),
+    49: ("space", "space", False),
+    50: ("grave", "grave", False),
+    51: ("backspace", "backspace", False),
+    53: ("esc", "esc", False),
+    57: ("caps_lock", "caps_lock", False),
+    122: ("f1", "f1", False),
+    120: ("f2", "f2", False),
+    99: ("f3", "f3", False),
+    118: ("f4", "f4", False),
+    96: ("f5", "f5", False),
+    97: ("f6", "f6", False),
+    98: ("f7", "f7", False),
+    100: ("f8", "f8", False),
+    101: ("f9", "f9", False),
+    109: ("f10", "f10", False),
+    103: ("f11", "f11", False),
+    111: ("f12", "f12", False),
+    105: ("f13", "f13", False),
+    107: ("f14", "f14", False),
+    113: ("f15", "f15", False),
+    106: ("f16", "f16", False),
+    64: ("f17", "f17", False),
+    79: ("f18", "f18", False),
+    80: ("f19", "f19", False),
+    90: ("f20", "f20", False),
+}
+
 
 def normalize_hotkey_spec(spec: str) -> str:
     s = (spec or "f2").strip().lower()
@@ -162,8 +239,8 @@ def _identify_key(key: object) -> Optional[tuple[str, str, bool]]:
         ch = getattr(key, "char", None)
         if ch in ("`", "~", "·") or (not IS_MAC and vk == 192) or (IS_MAC and vk == 50):
             return ("grave", "grave", False)
-        if vk is not None and not IS_MAC:
-            res = _identify_win_vk(vk)
+        if vk is not None:
+            res = MAC_VK_MAP.get(vk) if IS_MAC else _identify_win_vk(vk)
             if res is not None:
                 return res
         if ch and len(ch) == 1 and ch.isprintable():
@@ -242,6 +319,43 @@ class GlobalHotkeyManager:
     @property
     def is_combo_held(self) -> bool:
         return self._combo_down and not self._handsfree_locked
+
+    @property
+    def is_listener_alive(self) -> bool:
+        """返回底层键盘监听线程是否真实存活（macOS 未授辅助功能时线程会立即退出）."""
+        if self._listener is None:
+            return False
+        if not self._listener.is_alive():
+            return False
+        if IS_MAC:
+            # pynput 在未授权时可能短暂存活但 tap=None，同步检查 IS_TRUSTED
+            if getattr(self._listener, "IS_TRUSTED", True) is False:
+                return False
+        return True
+
+    def restart(self) -> None:
+        """重新拉起底层监听线程（用于 macOS 授权辅助功能后无需重启软件自动恢复）."""
+        if self._listener is not None:
+            try:
+                self._listener.stop()
+            except Exception:
+                pass
+            self._listener = None
+        if self._worker_thread is None or not self._worker_thread.is_alive():
+            self._worker_thread = threading.Thread(target=self._dispatch_loop, daemon=True)
+            self._worker_thread.start()
+        if IS_MAC:
+            self._listener = keyboard.Listener(
+                on_press=self._handle_press,
+                on_release=self._handle_release,
+                darwin_intercept=self._darwin_intercept,
+            )
+        else:
+            self._listener = keyboard.Listener(
+                win32_event_filter=self._win32_event_filter,
+            )
+        self._listener.daemon = True
+        self._listener.start()
 
     def notify_recording_state(self, active: bool) -> None:
         self._recording_active = active
@@ -465,6 +579,31 @@ class GlobalHotkeyManager:
         return True
 
     # ── macOS / 单元测试兼容回调 ──
+    def _sync_mac_modifiers(self, incoming_base: str, is_mod: bool) -> None:
+        """与 macOS 硬件修饰键实时状态对齐，自动清理因密码框/锁屏/切窗漏掉的残留修饰键."""
+        if not IS_MAC or not self._held_base_mods:
+            return
+        try:
+            import Quartz
+
+            flags = Quartz.CGEventSourceFlagsState(Quartz.kCGEventSourceStateCombinedSessionState)
+            flag_map = (
+                ("ctrl", Quartz.kCGEventFlagMaskControl),
+                ("alt", Quartz.kCGEventFlagMaskAlternate),
+                ("shift", Quartz.kCGEventFlagMaskShift),
+                ("cmd", Quartz.kCGEventFlagMaskCommand),
+            )
+            for base, mask in flag_map:
+                if is_mod and base == incoming_base:
+                    continue
+                if base in self._held_base_mods and not (flags & mask):
+                    self._held_base_mods.discard(base)
+                    self._held_exact_mods = {
+                        m for m in self._held_exact_mods if m != base and not m.startswith(base + "_")
+                    }
+        except Exception:
+            pass
+
     def _darwin_intercept(self, event_type, event):  # noqa: ANN001
         if getattr(self, "_suppress_next_darwin", False):
             self._suppress_next_darwin = False
@@ -476,16 +615,21 @@ class GlobalHotkeyManager:
             self._suppress_next_darwin = False
             return
         info = _identify_key(key)
-        if info is not None:
-            self._suppress_next_darwin = self._process_token_press(*info)
+        if info is None:
+            self._suppress_next_darwin = False
+            return
+        self._sync_mac_modifiers(info[1], info[2])
+        self._suppress_next_darwin = self._process_token_press(*info)
 
     def _handle_release(self, key: object, *args: object) -> None:
         if args and bool(args[0]):
             self._suppress_next_darwin = False
             return
         info = _identify_key(key)
-        if info is not None:
-            self._suppress_next_darwin = self._process_token_release(*info)
+        if info is None:
+            self._suppress_next_darwin = False
+            return
+        self._suppress_next_darwin = self._process_token_release(*info)
 
 
 def is_terminal_window_active() -> bool:
@@ -513,8 +657,32 @@ def is_terminal_window_active() -> bool:
         return False
 
 
+def _mac_post_cmd_vk(vk: int, delay: float) -> bool:
+    """macOS 使用 Quartz 硬件键码直发 Cmd+C/Cmd+V，线程安全且不受中文输入法或残留 Option 键干扰."""
+    try:
+        import Quartz
+
+        time.sleep(delay)
+        src = Quartz.CGEventSourceCreate(Quartz.kCGEventSourceStateHIDSystemState)
+        ev_down = Quartz.CGEventCreateKeyboardEvent(src, vk, True)
+        ev_up = Quartz.CGEventCreateKeyboardEvent(src, vk, False)
+        if ev_down is None or ev_up is None:
+            return False
+        Quartz.CGEventSetFlags(ev_down, Quartz.kCGEventFlagMaskCommand)
+        Quartz.CGEventSetFlags(ev_up, Quartz.kCGEventFlagMaskCommand)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_down)
+        time.sleep(0.015)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_up)
+        return True
+    except Exception:
+        return False
+
+
 def simulate_copy() -> None:
     """向当前活动窗口发送复制快捷键（Win: Ctrl+C / Mac: Cmd+C）."""
+    if IS_MAC and _mac_post_cmd_vk(0x08, 0.06):
+        return
+
     ctrl = keyboard.Controller()
     modifier = keyboard.Key.cmd if IS_MAC else keyboard.Key.ctrl
 
@@ -532,6 +700,9 @@ def simulate_copy() -> None:
 
 def simulate_paste() -> None:
     """向当前活动窗口光标处发送粘贴快捷键（Win: Ctrl+V / Mac: Cmd+V）."""
+    if IS_MAC and _mac_post_cmd_vk(0x09, 0.08):
+        return
+
     ctrl = keyboard.Controller()
     modifier = keyboard.Key.cmd if IS_MAC else keyboard.Key.ctrl
 
